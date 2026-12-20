@@ -64,6 +64,10 @@ VLESS+Vision+TCP、VLESS+TLS+WS、VMess+TLS+WS、Trojan+TLS、Hysteria2、VLESS+
 
 已经装好的机器：执行一次 `vasma`。只有策略或保活还是旧的，才会重载一次 Xray 或 sing-box。11 里的分流规则不会被改。
 
+## 一键安装的软件源（V1.1.20）
+
+一键安装只装依赖包，不跑 `apt-get upgrade` / `dist-upgrade`。安装前会 `apt-get update`，并自动处理锁等待、发行信息变化、过期索引、IPv4 回退、已停止维护系统的归档源，以及损坏的 `nginx.list`。Rocky / AlmaLinux / RHEL 按 RHEL 系识别；SELinux Enforcing 会改成 permissive 后继续。Xray 仍锁在 **v26.3.27**。
+
 ## Xray 版本锁（V1.1.17）
 
 Xray 26.9.9 起，Reality 服务端拒绝不带 X25519MLKEM768 的客户端（小火箭、sing-box、mihomo 等连不上 vless_reality_vision 和 Reality_XHTTP），26.7.11 起还删掉了 VMess none。所以脚本现在默认把 Xray 锁在 **v26.3.27**：

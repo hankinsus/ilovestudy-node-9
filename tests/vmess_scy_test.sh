@@ -5,7 +5,7 @@ set -e
 cd "$(dirname "$0")/.."
 fail() { echo "FAIL $*"; exit 1; }
 
-grep -q '^jiuheyi_version="V1.1.18"' install.sh || fail "version not V1.1.18"
+grep -q '^jiuheyi_version="V1.1.20"' install.sh || fail "version not V1.1.20"
 command -v jq >/dev/null || fail "jq needed"
 
 work=$(mktemp -d)

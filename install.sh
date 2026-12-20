@@ -6,7 +6,9 @@
 # 联合安装 AimiliVPN 时，出站为 127.0.0.1:8500。账号读 /opt/aimilivpn/vpngate_data/proxy_auth.json，没有就用 socks5 / ilovestudy。
 # 检测区
 # -------------------------------------------------------------
-jiuheyi_version="V1.1.19"
+jiuheyi_version="V1.1.20"
+# V1.1.20：一键安装补 apt-get update 和常见失败自动恢复（锁等待、releaseinfo、过期索引、IPv4、EOL 归档源、损坏 nginx.list）；
+# 正确识别 Debian/Rocky/Alma/RHEL，RHEL 系走 dnf/yum，SELinux Enforcing 改为 permissive 后继续。一键仍不跑 apt-get upgrade。Xray 仍锁 v26.3.27。
 # V1.1.19：菜单 19 DNS模式放到 18 后面。编号没改，选择仍是 19。
 # V1.1.18：VMess 订阅/分享链接加标准加密字段 scy=aes-128-gcm（vmess JSON scy、Clash cipher、sing-box security），旧字段 method/aid 保留；
 # 链接和订阅里的 fp 一直是 chrome，不改（chrome140 不是 Xray 标准值，其它客户端会报错；小火箭是否认它没验证），菜单和订阅提示里加小火箭设置说明。服务端入站不用改。
@@ -66,60 +68,466 @@ read() {
     builtin read "$@"
 }
 
-# 检查SELinux状态
+# 读取 os-release 字段。测试可设 JIUHEYI_OS_RELEASE_FILE。
+jiuheyiOsReleaseValue() {
+    local key="$1"
+    local file="${2:-${JIUHEYI_OS_RELEASE_FILE:-/etc/os-release}}"
+    local line value
+    [[ -f "${file}" ]] || return 1
+    line=$(grep -E "^${key}=" "${file}" | tail -n 1) || return 1
+    value="${line#*=}"
+    value="${value%\"}"
+    value="${value#\"}"
+    value="${value%\'}"
+    value="${value#\'}"
+    printf '%s\n' "${value}"
+}
+
+jiuheyiReadOsMeta() {
+    distroId=$(jiuheyiOsReleaseValue ID 2>/dev/null || true)
+    distroIdLike=$(jiuheyiOsReleaseValue ID_LIKE 2>/dev/null || true)
+    distroVersionId=$(jiuheyiOsReleaseValue VERSION_ID 2>/dev/null || true)
+    distroCodename=$(jiuheyiOsReleaseValue VERSION_CODENAME 2>/dev/null || true)
+    distroId=$(printf '%s' "${distroId}" | tr '[:upper:]' '[:lower:]')
+    distroIdLike=$(printf '%s' "${distroIdLike}" | tr '[:upper:]' '[:lower:]')
+}
+
+# Debian 11 LTS 已在 2026-08 结束；Ubuntu 只把默认源已下架、且没有继续托管的版本视为 EOL。
+jiuheyiDistroIsEol() {
+    local id="${distroId:-}"
+    local ver="${distroVersionId:-}"
+    local major="${ver%%.*}"
+    if [[ -z "${id}" ]]; then
+        jiuheyiReadOsMeta
+        id="${distroId:-}"
+        ver="${distroVersionId:-}"
+        major="${ver%%.*}"
+    fi
+    if [[ "${id}" == "debian" || "${release:-}" == "debian" ]]; then
+        [[ -n "${major}" && "${major}" -le 11 ]] && return 0
+        return 1
+    fi
+    if [[ "${id}" == "ubuntu" || "${release:-}" == "ubuntu" ]]; then
+        case "${ver}" in
+        22.04 | 24.04 | 26.04 | 26.10)
+            return 1
+            ;;
+        14.04 | 16.04 | 16.10 | 17.04 | 17.10 | 18.04 | 18.10 | 19.04 | 19.10 | 20.04 | 20.10 | 21.04 | 21.10 | 22.10 | 23.04 | 23.10 | 24.10 | 25.04 | 25.10)
+            return 0
+            ;;
+        esac
+        if [[ -n "${major}" && "${major}" -lt 22 ]]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+jiuheyiSetupPkgEnv() {
+    local conf
+    export DEBIAN_FRONTEND=noninteractive
+    export NEEDRESTART_MODE=a
+    export NEEDRESTART_SUSPEND=1
+    conf="${JIUHEYI_APT_CONF:-/etc/apt/apt.conf.d/99jiuheyi-install}"
+    if [[ -d "$(dirname "${conf}")" ]] || mkdir -p "$(dirname "${conf}")" 2>/dev/null; then
+        cat >"${conf}" <<'EOF'
+DPkg::Lock::Timeout "180";
+Acquire::Retries "3";
+Acquire::http::Timeout "20";
+Dpkg::Options { "--force-confdef"; "--force-confold"; };
+EOF
+    fi
+}
+
+jiuheyiAptLogFile() {
+    printf '%s\n' "${JIUHEYI_APT_LOG:-/tmp/jiuheyi-apt.log}"
+}
+
+jiuheyiAptHas() {
+    local log
+    log=$(jiuheyiAptLogFile)
+    [[ -f "${log}" ]] && grep -qiE "$1" "${log}"
+}
+
+jiuheyiFillAptArgs() {
+    JIUHEYI_APT_ARGS=(
+        -o "DPkg::Lock::Timeout=180"
+        -o "Acquire::Retries=3"
+        -o "Acquire::http::Timeout=20"
+        -o "Dpkg::Options::=--force-confdef"
+        -o "Dpkg::Options::=--force-confold"
+    )
+    if [[ "${JIUHEYI_APT_FORCE_IPV4:-}" == "1" ]]; then
+        JIUHEYI_APT_ARGS+=(-o "Acquire::ForceIPv4=true")
+    fi
+    if [[ "${JIUHEYI_APT_ALLOW_RELEASEINFO:-}" == "1" ]]; then
+        JIUHEYI_APT_ARGS+=(--allow-releaseinfo-change)
+    fi
+    if [[ "${JIUHEYI_APT_CHECK_VALID_UNTIL:-}" == "0" ]]; then
+        JIUHEYI_APT_ARGS+=(-o "Acquire::Check-Valid-Until=false")
+    fi
+}
+
+jiuheyiSleepRetry() {
+    local sec="${JIUHEYI_APT_RETRY_SLEEP:-3}"
+    if [[ "${sec}" != "0" ]]; then
+        sleep "${sec}"
+    fi
+}
+
+jiuheyiRepairDpkg() {
+    jiuheyiSetupPkgEnv
+    jiuheyiFillAptArgs
+    dpkg --configure -a >/dev/null 2>&1 || true
+    apt-get "${JIUHEYI_APT_ARGS[@]}" -y -f install >/dev/null 2>&1 || true
+}
+
+jiuheyiSyncClock() {
+    echoContent yellow " ---> 检测到系统时间偏差，尝试同步时间"
+    if command -v timedatectl >/dev/null 2>&1; then
+        timedatectl set-ntp true >/dev/null 2>&1 || true
+    fi
+    if command -v chronyc >/dev/null 2>&1; then
+        chronyc -a makestep >/dev/null 2>&1 || true
+    fi
+    if command -v ntpdate >/dev/null 2>&1; then
+        ntpdate -u pool.ntp.org >/dev/null 2>&1 || true
+    fi
+    jiuheyiSleepRetry
+}
+
+jiuheyiRewriteFileMirrors() {
+    local file="$1"
+    local from="$2"
+    local to="$3"
+    [[ -f "${file}" ]] || return 0
+    sed -i "s|${from}|${to}|g" "${file}" 2>/dev/null || true
+}
+
+jiuheyiSwitchEolMirrors() {
+    local listDir listFile f
+    listFile="${JIUHEYI_APT_SOURCES_LIST:-/etc/apt/sources.list}"
+    listDir="${JIUHEYI_APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
+    jiuheyiReadOsMeta
+    if ! jiuheyiDistroIsEol; then
+        return 1
+    fi
+    echoContent yellow " ---> 检测到已停止维护的系统版本，改用归档软件源"
+    if [[ "${distroId}" == "debian" || "${release:-}" == "debian" ]]; then
+        jiuheyiRewriteFileMirrors "${listFile}" "deb.debian.org" "archive.debian.org"
+        jiuheyiRewriteFileMirrors "${listFile}" "security.debian.org" "archive.debian.org"
+        jiuheyiRewriteFileMirrors "${listFile}" "ftp.debian.org" "archive.debian.org"
+        if [[ -d "${listDir}" ]]; then
+            for f in "${listDir}"/*.list "${listDir}"/*.sources; do
+                [[ -f "${f}" ]] || continue
+                jiuheyiRewriteFileMirrors "${f}" "deb.debian.org" "archive.debian.org"
+                jiuheyiRewriteFileMirrors "${f}" "security.debian.org" "archive.debian.org"
+                jiuheyiRewriteFileMirrors "${f}" "ftp.debian.org" "archive.debian.org"
+            done
+        fi
+    elif [[ "${distroId}" == "ubuntu" || "${release:-}" == "ubuntu" ]]; then
+        jiuheyiRewriteFileMirrors "${listFile}" "archive.ubuntu.com" "old-releases.ubuntu.com"
+        jiuheyiRewriteFileMirrors "${listFile}" "security.ubuntu.com" "old-releases.ubuntu.com"
+        jiuheyiRewriteFileMirrors "${listFile}" "cn.archive.ubuntu.com" "old-releases.ubuntu.com"
+        if [[ -d "${listDir}" ]]; then
+            for f in "${listDir}"/*.list "${listDir}"/*.sources; do
+                [[ -f "${f}" ]] || continue
+                jiuheyiRewriteFileMirrors "${f}" "archive.ubuntu.com" "old-releases.ubuntu.com"
+                jiuheyiRewriteFileMirrors "${f}" "security.ubuntu.com" "old-releases.ubuntu.com"
+            done
+        fi
+    else
+        return 1
+    fi
+    JIUHEYI_APT_CHECK_VALID_UNTIL=0
+    return 0
+}
+
+jiuheyiHandleAptFailure() {
+    if jiuheyiAptHas "Could not get lock|Unable to acquire the dpkg frontend lock|Could not get lock /var/lib"; then
+        echoContent yellow " ---> 软件源被占用，等待后重试"
+        jiuheyiSleepRetry
+        return 0
+    fi
+    if jiuheyiAptHas "is not valid yet|Release file.*not valid yet"; then
+        jiuheyiSyncClock
+        return 0
+    fi
+    if jiuheyiAptHas "changed its|allow-releaseinfo-change|repository .* changed"; then
+        echoContent yellow " ---> 软件源发行信息变化，允许后重试"
+        JIUHEYI_APT_ALLOW_RELEASEINFO=1
+        return 0
+    fi
+    if jiuheyiAptHas "Network is unreachable|Cannot initiate the connection to.*:443|Could not connect to.*:443|Failed to fetch.*Network is unreachable|Unable to connect.*IPv6|connect \\(101:"; then
+        echoContent yellow " ---> 网络获取失败，改用 IPv4 重试"
+        JIUHEYI_APT_FORCE_IPV4=1
+        return 0
+    fi
+    if jiuheyiAptHas "404  Not Found|404 Not Found|Failed to fetch.*404|Some index files failed to download|The repository .* does not have a Release file"; then
+        echoContent yellow " ---> 软件源索引过期或 404，重新 apt-get update"
+        if jiuheyiDistroIsEol; then
+            jiuheyiSwitchEolMirrors || true
+        fi
+        return 0
+    fi
+    return 1
+}
+
+jiuheyiQuarantineBrokenNginxList() {
+    local nginxList codename suite
+    nginxList="${JIUHEYI_NGINX_LIST:-/etc/apt/sources.list.d/nginx.list}"
+    [[ -f "${nginxList}" ]] || return 0
+    jiuheyiReadOsMeta
+    codename="${distroCodename:-}"
+    if [[ -z "${codename}" ]] && command -v lsb_release >/dev/null 2>&1; then
+        codename=$(lsb_release -cs 2>/dev/null || true)
+    fi
+    suite=$(awk '/^[[:space:]]*deb[[:space:]]/ {print $3; exit}' "${nginxList}" 2>/dev/null || true)
+    if [[ -n "${suite}" && -n "${codename}" && "${suite}" != "${codename}" ]]; then
+        echoContent yellow " ---> 发现不匹配的 nginx.list（${suite}），已停用"
+        mv "${nginxList}" "${nginxList}.jiuheyi-disabled" 2>/dev/null || rm -f "${nginxList}"
+        return 0
+    fi
+    if grep -qiE 'nginx.org|nginx.list' "${nginxList}" 2>/dev/null; then
+        jiuheyiSetupPkgEnv
+        jiuheyiFillAptArgs
+        if ! apt-get "${JIUHEYI_APT_ARGS[@]}" update >"$(jiuheyiAptLogFile)" 2>&1; then
+            if jiuheyiAptHas "nginx.org|nginx.list|does not have a Release file|404"; then
+                echoContent yellow " ---> 发现损坏的 nginx.list，已停用"
+                mv "${nginxList}" "${nginxList}.jiuheyi-disabled" 2>/dev/null || rm -f "${nginxList}"
+            fi
+        fi
+    fi
+}
+
+jiuheyiAptUpdate() {
+    local log attempt=1 max=5
+    log=$(jiuheyiAptLogFile)
+    jiuheyiSetupPkgEnv
+    jiuheyiRepairDpkg
+    jiuheyiQuarantineBrokenNginxList
+    while [[ "${attempt}" -le "${max}" ]]; do
+        jiuheyiFillAptArgs
+        if apt-get "${JIUHEYI_APT_ARGS[@]}" update >"${log}" 2>&1; then
+            if grep -qiE "changed its|allow-releaseinfo-change" "${log}" && [[ "${JIUHEYI_APT_ALLOW_RELEASEINFO:-}" != "1" ]]; then
+                JIUHEYI_APT_ALLOW_RELEASEINFO=1
+                attempt=$((attempt + 1))
+                continue
+            fi
+            return 0
+        fi
+        jiuheyiHandleAptFailure || true
+        attempt=$((attempt + 1))
+    done
+    if jiuheyiDistroIsEol && jiuheyiSwitchEolMirrors; then
+        jiuheyiFillAptArgs
+        apt-get "${JIUHEYI_APT_ARGS[@]}" update >"${log}" 2>&1 && return 0
+    fi
+    return 1
+}
+
+jiuheyiAptInstall() {
+    local log attempt=1 max=5
+    log=$(jiuheyiAptLogFile)
+    jiuheyiSetupPkgEnv
+    if ! jiuheyiAptUpdate; then
+        echoContent yellow " ---> apt-get update 未完全成功，继续尝试安装"
+    fi
+    jiuheyiRepairDpkg
+    while [[ "${attempt}" -le "${max}" ]]; do
+        jiuheyiFillAptArgs
+        if apt-get "${JIUHEYI_APT_ARGS[@]}" install -y "$@" >"${log}" 2>&1; then
+            return 0
+        fi
+        if jiuheyiAptHas "Unable to locate package|404|Some index files failed"; then
+            jiuheyiAptUpdate || true
+        else
+            jiuheyiHandleAptFailure || true
+            jiuheyiRepairDpkg
+        fi
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
+jiuheyiYumCmd() {
+    if command -v dnf >/dev/null 2>&1; then
+        printf '%s\n' dnf
+    elif command -v yum >/dev/null 2>&1; then
+        printf '%s\n' yum
+    else
+        printf '%s\n' yum
+    fi
+}
+
+jiuheyiCentos7Vault() {
+    local repoDir f
+    repoDir="${JIUHEYI_YUM_REPOS_DIR:-/etc/yum.repos.d}"
+    [[ "${centosVersion}" == "7" || "${distroVersionId%%.*}" == "7" ]] || return 1
+    echoContent yellow " ---> CentOS 7 镜像不可用，改用 vault.centos.org"
+    mkdir -p "${repoDir}"
+    if ls "${repoDir}"/CentOS-*.repo >/dev/null 2>&1; then
+        for f in "${repoDir}"/CentOS-*.repo; do
+            [[ -f "${f}" ]] || continue
+            sed -i 's/^mirrorlist=/#mirrorlist=/' "${f}" 2>/dev/null || true
+            sed -i 's|^#*baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|' "${f}" 2>/dev/null || true
+            sed -i 's|^#baseurl=http://vault.centos.org|baseurl=http://vault.centos.org|' "${f}" 2>/dev/null || true
+        done
+    else
+        cat >"${repoDir}/CentOS-Vault.repo" <<'EOF'
+[base]
+name=CentOS-7 - Base
+baseurl=http://vault.centos.org/centos/7/os/$basearch/
+gpgcheck=0
+enabled=1
+[updates]
+name=CentOS-7 - Updates
+baseurl=http://vault.centos.org/centos/7/updates/$basearch/
+gpgcheck=0
+enabled=1
+[extras]
+name=CentOS-7 - Extras
+baseurl=http://vault.centos.org/centos/7/extras/$basearch/
+gpgcheck=0
+enabled=1
+EOF
+    fi
+}
+
+jiuheyiYumInstall() {
+    local cmd log attempt=1 max=4
+    cmd=$(jiuheyiYumCmd)
+    log="${JIUHEYI_YUM_LOG:-/tmp/jiuheyi-yum.log}"
+    if [[ "${centosVersion}" == "7" || "${distroVersionId%%.*}" == "7" ]]; then
+        if ! "${cmd}" makecache >"${log}" 2>&1; then
+            jiuheyiCentos7Vault || true
+            "${cmd}" makecache >"${log}" 2>&1 || true
+        fi
+    fi
+    while [[ "${attempt}" -le "${max}" ]]; do
+        if "${cmd}" -y install "$@" >"${log}" 2>&1; then
+            return 0
+        fi
+        if grep -qiE "Could not resolve|Cannot find a valid baseurl|404|Failed to download|All mirrors were tried|Couldn't resolve host" "${log}"; then
+            if [[ "${centosVersion}" == "7" || "${distroVersionId%%.*}" == "7" ]]; then
+                jiuheyiCentos7Vault || true
+            fi
+        fi
+        jiuheyiSleepRetry
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
+jiuheyiVerifyKeyCommands() {
+    local cmd
+    for cmd in jq curl unzip openssl; do
+        if ! command -v "${cmd}" >/dev/null 2>&1; then
+            echoContent red " ---> 依赖命令不可用: ${cmd}"
+            return 1
+        fi
+        if ! "${cmd}" --help >/dev/null 2>&1 && ! "${cmd}" -h >/dev/null 2>&1 && ! "${cmd}" help >/dev/null 2>&1; then
+            echoContent red " ---> 依赖命令无法运行: ${cmd}"
+            return 1
+        fi
+    done
+}
+
+# 检查SELinux状态。Enforcing 时改为 permissive，避免 Rocky/Alma/RHEL 一键安装被直接拦住。
 checkCentosSELinux() {
+    local cfg
+    cfg="${JIUHEYI_SELINUX_CONFIG:-/etc/selinux/config}"
     if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" == "Enforcing" ]; then
-        echoContent yellow "# 注意事项"
-        echoContent yellow "检测到SELinux已开启，请手动关闭，教程如下"
-        echoContent yellow "执行 setenforce 0，并把 /etc/selinux/config 里的 SELINUX 改成 disabled"
-        exit 0
+        echoContent yellow " ---> 检测到 SELinux Enforcing，改为 permissive 以便安装继续"
+        setenforce 0 >/dev/null 2>&1 || true
+        if [[ -f "${cfg}" ]]; then
+            sed -i 's/^SELINUX=.*/SELINUX=permissive/' "${cfg}" 2>/dev/null || true
+        fi
+        if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" == "Enforcing" ]; then
+            echoContent yellow " ---> SELinux 仍为 Enforcing，请安装后检查 ${cfg}"
+        else
+            echoContent green " ---> SELinux 已切换为 permissive"
+        fi
     fi
 }
 checkSystem() {
-    if [[ -n $(find /etc -name "redhat-release") ]] || grep </proc/version -q -i "centos"; then
-        mkdir -p /etc/yum.repos.d
+    local issueFile procFile centosFile osId osLike osVer
+    issueFile="${JIUHEYI_ISSUE_FILE:-/etc/issue}"
+    procFile="${JIUHEYI_PROC_VERSION_FILE:-/proc/version}"
+    centosFile="${JIUHEYI_CENTOS_RELEASE_FILE:-/etc/centos-release}"
+    jiuheyiReadOsMeta
+    osId="${distroId}"
+    osLike="${distroIdLike}"
+    osVer="${distroVersionId}"
+    release=
+    centosVersion=
 
-        if [[ -f "/etc/centos-release" ]]; then
-            centosVersion=$(rpm -q centos-release | awk -F "[-]" '{print $3}' | awk -F "[.]" '{print $1}')
-
-            if [[ -z "${centosVersion}" ]] && grep </etc/centos-release -q -i "release 8"; then
-                centosVersion=8
-            fi
-        fi
-
-        release="centos"
-        installType='yum -y install'
-        removeType='yum -y remove'
-        #        upgrade="yum update -y --skip-broken"
-        checkCentosSELinux
-    elif { [[ -f "/etc/issue" ]] && grep -qi "Alpine" /etc/issue; } || { [[ -f "/proc/version" ]] && grep -qi "Alpine" /proc/version; }; then
+    # 优先用 /etc/os-release 的 ID。Ubuntu 的 /proc/version 里常出现 Debian 编译器字样，不能据此判成 Debian。
+    if [[ "${osId}" == "alpine" ]]; then
         release="alpine"
+    elif [[ "${osId}" == "debian" ]]; then
+        release="debian"
+    elif [[ "${osId}" == "ubuntu" ]]; then
+        release="ubuntu"
+    elif [[ "${osId}" == "centos" || "${osId}" == "rhel" || "${osId}" == "rocky" || "${osId}" == "almalinux" || "${osId}" == "ol" || "${osId}" == "scientific" ]] ||
+        [[ " ${osLike} " == *" rhel "* || " ${osLike} " == *" centos "* ]]; then
+        release="centos"
+    elif { [[ -f "${issueFile}" ]] && grep -qi "Alpine" "${issueFile}"; } || { [[ -f "${procFile}" ]] && grep -qi "Alpine" "${procFile}"; }; then
+        release="alpine"
+    elif { [[ -f "${issueFile}" ]] && grep -qi "ubuntu" "${issueFile}"; }; then
+        release="ubuntu"
+    elif { [[ -f "${issueFile}" ]] && grep -qi "debian" "${issueFile}"; }; then
+        release="debian"
+    elif [[ -n $(find /etc -name "redhat-release" 2>/dev/null) ]] || { [[ -f "${procFile}" ]] && grep -qi "centos" "${procFile}"; }; then
+        release="centos"
+    elif { [[ -f "${procFile}" ]] && grep -qi "ubuntu" "${procFile}"; }; then
+        release="ubuntu"
+    elif { [[ -f "${procFile}" ]] && grep -Eqi "(^|[^[:alnum:]])debian([^[:alnum:]]|$)" "${procFile}"; } && ! grep -qi "gcc (Debian" "${procFile}"; then
+        release="debian"
+    fi
+
+    if [[ "${release}" == "alpine" ]]; then
         installType='apk add'
         upgrade="apk update"
         removeType='apk del'
         nginxConfigPath=/etc/nginx/http.d/
-    elif { [[ -f "/etc/issue" ]] && grep -qi "debian" /etc/issue; } || { [[ -f "/proc/version" ]] && grep -qi "debian" /proc/version; } || { [[ -f "/etc/os-release" ]] && grep -qi "ID=debian" /etc/issue; }; then
-        release="debian"
+    elif [[ "${release}" == "debian" ]]; then
         installType='apt -y install'
         upgrade="apt update"
         updateReleaseInfoChange='apt-get --allow-releaseinfo-change update'
         removeType='apt -y autoremove'
-
-    elif { [[ -f "/etc/issue" ]] && grep -qi "ubuntu" /etc/issue; } || { [[ -f "/proc/version" ]] && grep -qi "ubuntu" /proc/version; }; then
-        release="ubuntu"
+    elif [[ "${release}" == "ubuntu" ]]; then
         installType='apt -y install'
         upgrade="apt update"
         updateReleaseInfoChange='apt-get --allow-releaseinfo-change update'
         removeType='apt -y autoremove'
-        if grep </etc/issue -q -i "16."; then
+        if [[ "${osVer}" == 16.* ]] || { [[ -z "${osId}" && -f "${issueFile}" ]] && grep -q -i "16." "${issueFile}"; }; then
             release=
         fi
+    elif [[ "${release}" == "centos" ]]; then
+        mkdir -p "${JIUHEYI_YUM_REPOS_DIR:-/etc/yum.repos.d}"
+        centosVersion="${osVer%%.*}"
+        if [[ -z "${centosVersion}" && -f "${centosFile}" ]]; then
+            centosVersion=$(rpm -q centos-release 2>/dev/null | awk -F "[-]" '{print $3}' | awk -F "[.]" '{print $1}')
+            if [[ -z "${centosVersion}" ]] && grep <"${centosFile}" -q -i "release 8"; then
+                centosVersion=8
+            fi
+        fi
+        release="centos"
+        if command -v dnf >/dev/null 2>&1; then
+            installType='dnf -y install'
+            removeType='dnf -y remove'
+        else
+            installType='yum -y install'
+            removeType='yum -y remove'
+        fi
+        checkCentosSELinux
     fi
 
     if [[ -z ${release} ]]; then
         echoContent red "\n本脚本不支持此系统，请将下方日志反馈给开发者\n"
-        echoContent yellow "$(cat /etc/issue)"
-        echoContent yellow "$(cat /proc/version)"
+        echoContent yellow "$(cat "${issueFile}" 2>/dev/null || true)"
+        echoContent yellow "$(cat "${procFile}" 2>/dev/null || true)"
         exit 0
     fi
 }
@@ -1126,29 +1534,34 @@ checkRoot() {
 # 安装工具包
 installTools() {
     echoContent skyBlue "\n进度  $1/${totalProgress} : 安装工具"
-    # 修复ubuntu个别系统问题
-    if [[ "${release}" == "ubuntu" ]]; then
-        dpkg --configure -a >/dev/null 2>&1 || true
+    # 修复 Debian/Ubuntu 中断的 dpkg 状态，并等待 apt 锁，不再强杀 apt 进程。
+    if [[ "${release}" == "ubuntu" || "${release}" == "debian" ]]; then
+        jiuheyiRepairDpkg
     fi
 
     if [[ "${JIUHEYI_ONECLICK:-}" == "1" || "${AIMILI_SUITE:-}" == "1" ]]; then
         jiuheyiInstallDeps || exit 1
     else
-        if [[ -n $(pgrep -f "apt") ]]; then
-            pgrep -f apt | xargs kill -9
-        fi
         echoContent green " ---> 检查、安装更新【新机器会很慢，如长时间无反应，请手动停止后重新执行】"
-        if [[ "${release}" != "centos" ]]; then
+        if [[ "${release}" == "ubuntu" || "${release}" == "debian" ]]; then
+            JIUHEYI_APT_LOG=/etc/v2ray-agent/install.log
+            jiuheyiAptUpdate || ${upgrade} >/etc/v2ray-agent/install.log 2>&1
+            if grep <"/etc/v2ray-agent/install.log" -q "changed"; then
+                JIUHEYI_APT_ALLOW_RELEASEINFO=1
+                ${updateReleaseInfoChange} >/dev/null 2>&1 || true
+            fi
+        elif [[ "${release}" != "centos" ]]; then
             ${upgrade} >/etc/v2ray-agent/install.log 2>&1
-        fi
-        if grep <"/etc/v2ray-agent/install.log" -q "changed"; then
-            ${updateReleaseInfoChange} >/dev/null 2>&1
         fi
     fi
 
     if [[ "${release}" == "centos" ]]; then
         rm -rf /var/run/yum.pid
-        ${installType} epel-release >/dev/null 2>&1
+        if [[ "${centosVersion}" == "7" ]]; then
+            jiuheyiYumInstall epel-release >/dev/null 2>&1 || ${installType} epel-release >/dev/null 2>&1
+        else
+            ${installType} epel-release >/dev/null 2>&1
+        fi
     fi
 
     if ! sudo --version >/dev/null 2>&1; then
@@ -1242,7 +1655,7 @@ installTools() {
         echoContent green " ---> 安装dig"
         if echo "${installType}" | grep -qw "apt"; then
             ${installType} dnsutils >/dev/null 2>&1
-        elif echo "${installType}" | grep -qw "yum"; then
+        elif echo "${installType}" | grep -Eqw "yum|dnf"; then
             ${installType} bind-utils >/dev/null 2>&1
         elif echo "${installType}" | grep -qw "apk"; then
             ${installType} bind-tools >/dev/null 2>&1
@@ -11751,12 +12164,27 @@ jiuheyiInstallDefaultSubscribe() {
     if ! command -v nginx >/dev/null 2>&1; then
         if [[ "${JIUHEYI_ONECLICK:-}" == "1" || "${AIMILI_SUITE:-}" == "1" ]]; then
             echoContent green " ---> 安装 Nginx，不更新系统"
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get install -y nginx >/tmp/jiuheyi-nginx.log 2>&1 || {
-                echoContent red " ---> Nginx 安装失败，没有订阅"
-                tail -n 20 /tmp/jiuheyi-nginx.log || true
-                return 1
-            }
+            jiuheyiSetupPkgEnv
+            jiuheyiQuarantineBrokenNginxList
+            if [[ "${release}" == "ubuntu" || "${release}" == "debian" ]]; then
+                if ! jiuheyiAptInstall nginx; then
+                    echoContent red " ---> Nginx 安装失败，没有订阅"
+                    tail -n 20 "$(jiuheyiAptLogFile)" || true
+                    return 1
+                fi
+            elif [[ "${release}" == "centos" ]]; then
+                if ! jiuheyiYumInstall nginx; then
+                    echoContent red " ---> Nginx 安装失败，没有订阅"
+                    tail -n 20 "${JIUHEYI_YUM_LOG:-/tmp/jiuheyi-yum.log}" || true
+                    return 1
+                fi
+            else
+                apt-get install -y nginx >/tmp/jiuheyi-nginx.log 2>&1 || {
+                    echoContent red " ---> Nginx 安装失败，没有订阅"
+                    tail -n 20 /tmp/jiuheyi-nginx.log || true
+                    return 1
+                }
+            fi
         else
             installNginxTools
         fi
@@ -12029,11 +12457,28 @@ jiuheyiJudgeEnvironment() {
 
 jiuheyiInstallDeps() {
     echoContent green " ---> 安装依赖包，不更新系统"
-    export DEBIAN_FRONTEND=noninteractive
+    jiuheyiSetupPkgEnv
     if [[ "${release}" == "ubuntu" || "${release}" == "debian" ]]; then
-        if ! apt-get install -y wget curl unzip socat tar cron jq openssl qrencode lsb-release lsof dnsutils sudo ca-certificates procps iproute2 >/tmp/jiuheyi-deps.log 2>&1; then
+        # 只刷新软件源索引并安装依赖，不执行 apt-get upgrade / dist-upgrade。
+        if ! jiuheyiAptInstall wget curl unzip socat tar cron jq openssl qrencode lsb-release lsof dnsutils sudo ca-certificates procps iproute2 gnupg2 binutils; then
             echoContent red " ---> 依赖包安装失败"
-            tail -n 20 /tmp/jiuheyi-deps.log || true
+            tail -n 20 "$(jiuheyiAptLogFile)" || true
+            return 1
+        fi
+        if ! jiuheyiVerifyKeyCommands; then
+            echoContent red " ---> 依赖包安装失败"
+            return 1
+        fi
+    elif [[ "${release}" == "centos" ]]; then
+        jiuheyiYumInstall epel-release >/dev/null 2>&1 || true
+        if ! jiuheyiYumInstall wget curl unzip socat tar cronie jq openssl qrencode lsof bind-utils sudo ca-certificates procps-ng iproute gnupg2 binutils; then
+            echoContent red " ---> 依赖包安装失败"
+            tail -n 20 "${JIUHEYI_YUM_LOG:-/tmp/jiuheyi-yum.log}" || true
+            return 1
+        fi
+        jiuheyiYumInstall redhat-lsb-core >/dev/null 2>&1 || true
+        if ! jiuheyiVerifyKeyCommands; then
+            echoContent red " ---> 依赖包安装失败"
             return 1
         fi
     fi
