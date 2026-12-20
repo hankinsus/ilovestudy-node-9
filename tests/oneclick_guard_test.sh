@@ -17,7 +17,13 @@ grep -q '判断环境' "$script"
 grep -q '请输入用户名前缀，直接回车随机' "$script"
 grep -q '无域名 Reality，清掉后重新安装' "$script"
 grep -q '环境可以安装' "$script"
-grep -q 'apt-get install -y wget curl unzip' "$script"
+grep -q 'jiuheyiAptInstall wget curl unzip' "$script"
+grep -q 'gnupg2 binutils' "$script"
+grep -q '不执行 apt-get upgrade / dist-upgrade' "$script"
+if grep -q 'pgrep -f apt | xargs kill -9' "$script"; then
+    echo "unsafe apt kill is still present" >&2
+    exit 1
+fi
 
 selectCustomInstallType=',7,'
 if echo ",${selectCustomInstallType}," | grep -q ',7,' && ! echo ",${selectCustomInstallType}," | grep -Eq ',(0|1|2|3|4|5|12),'; then

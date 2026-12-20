@@ -19,6 +19,9 @@ jobs:
           bash tests/socks5_nonglobal_test.sh
           bash tests/rule_list_test.sh
           bash tests/set_egress_test.sh
+          bash tests/xray_pin_test.sh
+          bash tests/vmess_scy_test.sh
+          bash tests/pkg_install_recovery_test.sh
       - name: Install Reality without a domain
         run: sudo JIUHEYI_REALITY_DOMAIN=www.apple.com bash "$GITHUB_WORKSPACE/install.sh"
       - name: Check the result
