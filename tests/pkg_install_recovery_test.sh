@@ -273,10 +273,32 @@ jiuheyiQuarantineBrokenNginxList
 [[ ! -f "$JIUHEYI_NGINX_LIST" ]] || fail "mismatched nginx.list was not quarantined"
 [[ -f "${JIUHEYI_NGINX_LIST}.jiuheyi-disabled" ]] || fail "quarantined nginx.list missing"
 
+# official nginx.org signed-by format with matching codename must stay
+reset_apt_flags
+MOCK_APT_MODE=ok
+JIUHEYI_OS_RELEASE_FILE="$work/os-ubuntu"
+rm -f "$JIUHEYI_NGINX_LIST" "${JIUHEYI_NGINX_LIST}.jiuheyi-disabled"
+printf 'deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] http://nginx.org/packages/ubuntu noble nginx\n' >"$JIUHEYI_NGINX_LIST"
+jiuheyiQuarantineBrokenNginxList
+[[ -f "$JIUHEYI_NGINX_LIST" ]] || fail "matching signed-by nginx.list was quarantined"
+[[ ! -f "${JIUHEYI_NGINX_LIST}.jiuheyi-disabled" ]] || fail "matching signed-by nginx.list created .jiuheyi-disabled"
+grep -q 'noble' "$JIUHEYI_NGINX_LIST" || fail "matching signed-by nginx.list content changed"
+
+# official nginx.org signed-by format with mismatched codename must be quarantined
+reset_apt_flags
+MOCK_APT_MODE=ok
+JIUHEYI_OS_RELEASE_FILE="$work/os-ubuntu"
+rm -f "$JIUHEYI_NGINX_LIST" "${JIUHEYI_NGINX_LIST}.jiuheyi-disabled"
+printf 'deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] http://nginx.org/packages/ubuntu focal nginx\n' >"$JIUHEYI_NGINX_LIST"
+jiuheyiQuarantineBrokenNginxList
+[[ ! -f "$JIUHEYI_NGINX_LIST" ]] || fail "mismatched signed-by nginx.list was not quarantined"
+[[ -f "${JIUHEYI_NGINX_LIST}.jiuheyi-disabled" ]] || fail "quarantined signed-by nginx.list missing"
+
 # broken nginx.list that makes apt-get update fail
 reset_apt_flags
 MOCK_APT_MODE=nginx
 JIUHEYI_OS_RELEASE_FILE="$work/os-ubuntu"
+rm -f "${JIUHEYI_NGINX_LIST}.jiuheyi-disabled"
 printf 'deb http://nginx.org/packages/mainline/ubuntu noble nginx\n' >"$JIUHEYI_NGINX_LIST"
 jiuheyiQuarantineBrokenNginxList
 [[ ! -f "$JIUHEYI_NGINX_LIST" ]] || fail "failing nginx.list was not quarantined"

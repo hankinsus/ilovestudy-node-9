@@ -282,7 +282,7 @@ jiuheyiQuarantineBrokenNginxList() {
     if [[ -z "${codename}" ]] && command -v lsb_release >/dev/null 2>&1; then
         codename=$(lsb_release -cs 2>/dev/null || true)
     fi
-    suite=$(awk '/^[[:space:]]*deb[[:space:]]/ {print $3; exit}' "${nginxList}" 2>/dev/null || true)
+    suite=$(sed -E 's/\[[^]]*\]//' "${nginxList}" 2>/dev/null | awk '/^[[:space:]]*deb[[:space:]]/ {print $3; exit}' || true)
     if [[ -n "${suite}" && -n "${codename}" && "${suite}" != "${codename}" ]]; then
         echoContent yellow " ---> 发现不匹配的 nginx.list（${suite}），已停用"
         mv "${nginxList}" "${nginxList}.jiuheyi-disabled" 2>/dev/null || rm -f "${nginxList}"
