@@ -6,7 +6,7 @@
 # 联合安装 AimiliVPN 时，出站为 127.0.0.1:8500。账号读 /opt/aimilivpn/vpngate_data/proxy_auth.json，没有就用 socks5 / ilovestudy。
 # 检测区
 # -------------------------------------------------------------
-jiuheyi_version="V1.1.20"
+jiuheyi_version="V1.1.21"
 # V1.1.20：一键安装补 apt-get update 和常见失败自动恢复（锁等待、releaseinfo、过期索引、IPv4、EOL 归档源、损坏 nginx.list）；
 # 正确识别 Debian/Rocky/Alma/RHEL，RHEL 系走 dnf/yum，SELinux Enforcing 改为 permissive 后继续。一键仍不跑 apt-get upgrade。Xray 仍锁 v26.3.27。
 # V1.1.19：菜单 19 DNS模式放到 18 后面。编号没改，选择仍是 19。
@@ -2411,13 +2411,13 @@ acmeInstallSSL() {
 
     if [[ "${dnsAPIType}" == "cloudflare" ]]; then
         echoContent green " ---> DNS API 生成证书中"
-        sudo CF_Token="${cfAPIToken}" "$HOME/.acme.sh/acme.sh" --issue -d "${dnsAPIDomain}" ${dnsAPIExtraDomain} --dns dns_cf -k ec-256 --server "${sslType}" ${sslIPv6} 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
+        sudo CF_Token="${cfAPIToken}" "$HOME/.acme.sh/acme.sh" --issue -d "${dnsAPIDomain}" ${dnsAPIExtraDomain} --dns dns_cf -k ec-384 --server "${sslType}" ${sslIPv6} 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
     elif [[ "${dnsAPIType}" == "aliyun" ]]; then
         echoContent green " --->  DNS API 生成证书中"
-        sudo Ali_Key="${aliKey}" Ali_Secret="${aliSecret}" "$HOME/.acme.sh/acme.sh" --issue -d "${dnsAPIDomain}" ${dnsAPIExtraDomain} --dns dns_ali -k ec-256 --server "${sslType}" ${sslIPv6} 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
+        sudo Ali_Key="${aliKey}" Ali_Secret="${aliSecret}" "$HOME/.acme.sh/acme.sh" --issue -d "${dnsAPIDomain}" ${dnsAPIExtraDomain} --dns dns_ali -k ec-384 --server "${sslType}" ${sslIPv6} 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
     else
         echoContent green " ---> 生成证书中"
-        sudo "$HOME/.acme.sh/acme.sh" --issue -d "${tlsDomain}" --standalone -k ec-256 --server "${sslType}" ${sslIPv6} 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
+        sudo "$HOME/.acme.sh/acme.sh" --issue -d "${tlsDomain}" --standalone -k ec-384 --server "${sslType}" ${sslIPv6} 2>&1 | tee -a /etc/v2ray-agent/tls/acme.log >/dev/null
     fi
 }
 # 自定义端口
@@ -12084,10 +12084,10 @@ jiuheyiIssueDomainCert() {
     wr=$(jiuheyiAcmeWebroot)
     # 自己目录里已有有效证书时 acme.sh 返回 2（跳过），不重签，省 Let's Encrypt 额度
     if [[ -n "${wr}" ]]; then
-        "${acme[@]}" --issue -d "${domain}" -w "${wr}" --server letsencrypt --keylength ec-256 >>/etc/v2ray-agent/tls/acme.log 2>&1 || issue_status=$?
+        "${acme[@]}" --issue -d "${domain}" -w "${wr}" --server letsencrypt --keylength ec-384 >>/etc/v2ray-agent/tls/acme.log 2>&1 || issue_status=$?
     else
         handleNginx stop || true
-        "${acme[@]}" --issue -d "${domain}" --standalone --httpport 80 --server letsencrypt --keylength ec-256 >>/etc/v2ray-agent/tls/acme.log 2>&1 || issue_status=$?
+        "${acme[@]}" --issue -d "${domain}" --standalone --httpport 80 --server letsencrypt --keylength ec-384 >>/etc/v2ray-agent/tls/acme.log 2>&1 || issue_status=$?
     fi
     if [[ "${issue_status}" -ne 0 && "${issue_status}" -ne 2 ]]; then
         handleNginx start || true
